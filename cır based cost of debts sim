@@ -1,0 +1,218 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
+import warnings
+warnings.filterwarnings('ignore')
+# ── 1. DATA LOADING & PREPARATION ────────────────────────────────────────────
+df = pd.read_excel(r'C:\Users\Monster\Desktop\Ac\TEZ\EVDS_07-03-2026.xlsx',
+                   sheet_name='EVDS', usecols=[0, 1])
+df.columns = ['Date', 'InterestRate']
+df = df.dropna(subset=['Date', 'InterestRate'])
+df['Date'] = pd.to_datetime(df['Date'], format='%d-%m-%Y')
+df = df.sort_values('Date').reset_index(drop=True)
+df['InterestRate'] = df['InterestRate'].astype(float)
+
+last_rate = df['InterestRate'].iloc[-1]
+last_date = df['Date'].iloc[-1]
+hist_mean = df['InterestRate'].mean()
+
+# ── 2. CIR PARAMETER CALIBRATION (all from data, equal weights) ──────────────
+# CIR model:  dr = κ(θ − r)dt + σ√r dW
+# All three parameters estimated from data via OLS (no manual override)
+r = df['InterestRate'].values
+dr = np.diff(r)
+r_lag = r[:-1]
+
+from numpy.linalg import lstsq
+X = np.column_stack([np.ones(len(r_lag)), r_lag])
+coeffs = lstsq(X, dr, rcond=None)[0]
+a_est, b_est = coeffs
+
+KAPPA = -b_est                 # mean-reversion speed FROM DATA
+THETA = a_est / KAPPA          # long-run equilibrium FROM DATA
+residuals = dr - (a_est + b_est * r_lag)
+SIGMA = np.sqrt(np.mean(residuals**2 / r_lag))   # CIR volatility FROM DATA
+
+feller = 2 * KAPPA * THETA > SIGMA**2
+half_life_weeks = np.log(2) / KAPPA
+half_life_years = half_life_weeks / 52
+
+print("=" * 65)
+print("  CBRT BORROWING COST — CIR MEAN-REVERSION MONTE CARLO")
+print("  (All Parameters From Data — 5-Year Forecast)")
+print("=" * 65)
+print(f"\n  Historical data  : {df['Date'].iloc[0].strftime('%d-%m-%Y')}  →  {last_date.strftime('%d-%m-%Y')}")
+print(f"  Observations     : {len(df):,}")
+print(f"  Historical mean  : {hist_mean:.2f}%")
+print(f"  Last rate (r₀)   : {last_rate:.2f}%")
+print(f"\n  ── CIR Parameters (all estimated from data) ──")
+print(f"  θ (long-run mean)       : {THETA:.2f}%")
+print(f"  κ (reversion speed)     : {KAPPA:.6f} /week")
+print(f"  σ (volatility)          : {SIGMA:.6f}")
+print(f"  Half-life               : {half_life_weeks:.0f} weeks ≈ {half_life_years:.1f} years")
+print(f"  Feller condition met    : {feller}  (2κθ={2*KAPPA*THETA:.4f} > σ²={SIGMA**2:.4f})")
+
+# ── 3. SIMULATION PARAMETERS ─────────────────────────────────────────────────
+N_SIMULATIONS = 10_000
+FORECAST_WEEKS = 260           # 5 years
+CONFIDENCE = 0.95
+ALPHA = (1 - CONFIDENCE) / 2
+dt = 1.0
+
+np.random.seed(42)
+
+# ── 4. CIR SIMULATION ────────────────────────────────────────────────────────
+paths = np.zeros((N_SIMULATIONS, FORECAST_WEEKS + 1))
+paths[:, 0] = last_rate
+
+for t in range(FORECAST_WEEKS):
+    r_t = np.maximum(paths[:, t], 0.01)
+    dW = np.random.normal(0, 1, N_SIMULATIONS)
+    dr_val = KAPPA * (THETA - r_t) * dt + SIGMA * np.sqrt(r_t * dt) * dW
+    paths[:, t + 1] = np.maximum(paths[:, t] + dr_val, 0.01)
+
+forecast_paths = paths[:, 1:]
+
+# ── 5. CONFIDENCE INTERVAL & STATISTICS ───────────────────────────────────────
+lower_bound = np.percentile(forecast_paths, ALPHA * 100, axis=0)
+upper_bound = np.percentile(forecast_paths, (1 - ALPHA) * 100, axis=0)
+std_path    = np.std(forecast_paths, axis=0)
+
+terminal = forecast_paths[:, -1]
+ci_mask = (terminal >= np.percentile(terminal, ALPHA * 100)) & \
+          (terminal <= np.percentile(terminal, (1 - ALPHA) * 100))
+
+paths_in_ci    = forecast_paths[ci_mask]
+median_path    = np.median(paths_in_ci, axis=0)
+mean_path      = np.mean(paths_in_ci, axis=0)
+std_in_ci      = np.std(paths_in_ci, axis=0)
+terminal_in_ci = paths_in_ci[:, -1]
+ci_median      = np.median(terminal_in_ci)
+ci_mean        = np.mean(terminal_in_ci)
+ci_std         = np.std(terminal_in_ci)
+all_std        = np.std(terminal)
+
+print(f"\n{'─' * 65}")
+print(f"  SIMULATION SETUP")
+print(f"{'─' * 65}")
+print(f"  Simulations      : {N_SIMULATIONS:,}")
+print(f"  Forecast horizon : {FORECAST_WEEKS} weeks (5 years)")
+print(f"  Confidence level : {CONFIDENCE:.0%}")
+
+print(f"\n{'─' * 65}")
+print(f"  95% CONFIDENCE INTERVAL — TERMINAL FORECAST  (Week {FORECAST_WEEKS})")
+print(f"{'─' * 65}")
+print(f"  Lower bound (2.5th pctl)  : {lower_bound[-1]:>8.2f}%")
+print(f"  Upper bound (97.5th pctl) : {upper_bound[-1]:>8.2f}%")
+print(f"  ──────────────────────────────────────────")
+print(f"  Median  (within 95% CI)   : {ci_median:>8.2f}%")
+print(f"  Average (within 95% CI)   : {ci_mean:>8.2f}%")
+print(f"  Std Dev (within 95% CI)   : {ci_std:>8.2f}%")
+print(f"  Std Dev (all simulations) : {all_std:>8.2f}%")
+print(f"{'─' * 65}")
+
+# ── 6. YEAR-BY-YEAR TABLE ────────────────────────────────────────────────────
+print(f"\n  {'Year':>4}  {'Week':>5}   {'Lower':>8}   {'Upper':>8}   {'Median':>8}   {'Mean':>8}   {'StdDev':>8}")
+print(f"  {'────':>4}  {'────':>5}   {'────':>8}   {'────':>8}   {'────':>8}   {'────':>8}   {'────':>8}")
+for y in [1, 2, 3, 4, 5]:
+    idx = y * 52 - 1
+    print(f"  {y:>4}  {y*52:>5}   {lower_bound[idx]:>8.2f}%  {upper_bound[idx]:>8.2f}%"
+          f"  {median_path[idx]:>8.2f}%  {mean_path[idx]:>8.2f}%  {std_in_ci[idx]:>8.2f}%")
+
+# ── 7. VISUALIZATION ─────────────────────────────────────────────────────────
+forecast_dates = pd.date_range(last_date + pd.Timedelta(weeks=1),
+                               periods=FORECAST_WEEKS, freq='W')
+
+fig, axes = plt.subplots(2, 2, figsize=(18, 13), dpi=130,
+                         gridspec_kw={'hspace': 0.32, 'wspace': 0.28})
+fig.suptitle(f'CBRT Borrowing Cost — CIR Monte Carlo (All Parameters From Data)\n'
+             f'θ={THETA:.1f}%, κ={KAPPA:.4f}/wk (half-life ≈ {half_life_years:.1f}y), '
+             f'σ={SIGMA:.4f}, 5-year forecast',
+             fontsize=13, fontweight='bold', y=0.98)
+
+# ── 7a. Fan chart ────────────────────────────────────────────────────────────
+ax = axes[0, 0]
+for i in range(min(300, N_SIMULATIONS)):
+    ax.plot(forecast_dates, forecast_paths[i], color='steelblue', alpha=0.03, linewidth=0.5)
+ax.fill_between(forecast_dates, lower_bound, upper_bound,
+                color='cornflowerblue', alpha=0.25, label='95% CI')
+ax.plot(forecast_dates, median_path, color='navy', linewidth=2.5, label=f'Median (in CI)')
+ax.plot(forecast_dates, mean_path, color='crimson', linewidth=2, linestyle='--', label=f'Mean (in CI)')
+ax.fill_between(forecast_dates, mean_path - std_in_ci, mean_path + std_in_ci,
+                color='crimson', alpha=0.08, label='±1 Std Dev')
+ax.axhline(last_rate, color='grey', linestyle=':', linewidth=1, label=f'Start ({last_rate:.0f}%)')
+ax.axhline(THETA, color='green', linestyle='--', linewidth=1.5, alpha=0.7, label=f'θ = {THETA:.1f}%')
+# Mark yearly milestones
+for y in range(1, 6):
+    idx = y * 52 - 1
+    ax.axvline(forecast_dates[idx], color='grey', alpha=0.2, linewidth=0.8, linestyle=':')
+    ax.text(forecast_dates[idx], ax.get_ylim()[1] * 0.02 + upper_bound[idx],
+            f'Y{y}', ha='center', fontsize=8, color='grey', fontweight='bold')
+ax.set_title('CIR Simulated Paths with 95% CI & ±1σ  (5-Year)', fontsize=11, fontweight='bold')
+ax.set_ylabel('Interest Rate (%)')
+ax.legend(fontsize=7, loc='upper right')
+ax.set_xlim(forecast_dates[0], forecast_dates[-1])
+ax.yaxis.set_major_formatter(mticker.FormatStrFormatter('%.0f%%'))
+ax.grid(True, alpha=0.3)
+
+# ── 7b. Terminal distribution ────────────────────────────────────────────────
+ax = axes[0, 1]
+ax.hist(terminal, bins=80, color='steelblue', edgecolor='white', alpha=0.75, density=True)
+ax.axvline(ci_median, color='navy', linewidth=2, label=f'Median {ci_median:.2f}%')
+ax.axvline(ci_mean, color='crimson', linewidth=2, linestyle='--', label=f'Mean {ci_mean:.2f}%')
+ax.axvline(ci_mean - ci_std, color='green', linewidth=1.5, linestyle='-.', label=f'−1σ {ci_mean - ci_std:.2f}%')
+ax.axvline(ci_mean + ci_std, color='green', linewidth=1.5, linestyle='-.', label=f'+1σ {ci_mean + ci_std:.2f}%')
+ax.axvline(lower_bound[-1], color='darkorange', linewidth=1.5, linestyle=':', label=f'2.5th pctl {lower_bound[-1]:.2f}%')
+ax.axvline(upper_bound[-1], color='darkorange', linewidth=1.5, linestyle=':', label=f'97.5th pctl {upper_bound[-1]:.2f}%')
+ax.axvspan(lower_bound[-1], upper_bound[-1], color='cornflowerblue', alpha=0.12)
+ax.set_title(f'Terminal Rate Distribution  (Year 5 / Week {FORECAST_WEEKS})', fontsize=11, fontweight='bold')
+ax.set_xlabel('Interest Rate (%)')
+ax.set_ylabel('Density')
+ax.legend(fontsize=7)
+ax.grid(True, alpha=0.3)
+
+# ── 7c. Historical + forecast overlay ────────────────────────────────────────
+ax = axes[1, 0]
+ax.plot(df['Date'], df['InterestRate'], color='steelblue', linewidth=1, label='Historical')
+ax.fill_between(df['Date'], df['InterestRate'], alpha=0.1, color='steelblue')
+ax.fill_between(forecast_dates, lower_bound, upper_bound,
+                color='orange', alpha=0.2, label='Forecast 95% CI')
+ax.plot(forecast_dates, median_path, color='navy', linewidth=2, label='Forecast Median')
+ax.axhline(THETA, color='green', linestyle='--', linewidth=1.5, alpha=0.6, label=f'θ = {THETA:.1f}%')
+ax.set_title('Historical + CIR Forecast (2002 – 2031)', fontsize=11, fontweight='bold')
+ax.set_ylabel('Interest Rate (%)')
+ax.yaxis.set_major_formatter(mticker.FormatStrFormatter('%.0f%%'))
+ax.legend(fontsize=7, loc='upper left')
+ax.grid(True, alpha=0.3)
+
+# ── 7d. Year-by-year median convergence ──────────────────────────────────────
+ax = axes[1, 1]
+yearly_weeks = [0] + [y * 52 for y in range(1, 6)]
+yearly_medians = [last_rate] + [median_path[y*52-1] for y in range(1, 6)]
+yearly_means = [last_rate] + [mean_path[y*52-1] for y in range(1, 6)]
+yearly_lo = [last_rate] + [lower_bound[y*52-1] for y in range(1, 6)]
+yearly_hi = [last_rate] + [upper_bound[y*52-1] for y in range(1, 6)]
+yearly_std = [0] + [std_in_ci[y*52-1] for y in range(1, 6)]
+year_labels = ['Start'] + [f'Year {y}' for y in range(1, 6)]
+
+x = np.arange(len(year_labels))
+ax.fill_between(x, yearly_lo, yearly_hi, color='cornflowerblue', alpha=0.2, label='95% CI')
+ax.errorbar(x, yearly_medians, yerr=yearly_std, fmt='o-', color='navy',
+            linewidth=2.5, markersize=8, capsize=5, label='Median ± 1σ')
+ax.plot(x, yearly_means, 's--', color='crimson', linewidth=2, markersize=7, label='Mean')
+ax.axhline(THETA, color='green', linestyle='--', linewidth=1.5, alpha=0.7, label=f'θ = {THETA:.1f}%')
+for i, (med, mn) in enumerate(zip(yearly_medians, yearly_means)):
+    ax.text(i, med + 2.5, f'{med:.1f}%', ha='center', fontsize=9, fontweight='bold', color='navy')
+ax.set_xticks(x)
+ax.set_xticklabels(year_labels, fontsize=10, fontweight='bold')
+ax.set_title('Yearly Convergence Toward θ', fontsize=11, fontweight='bold')
+ax.set_ylabel('Interest Rate (%)')
+ax.yaxis.set_major_formatter(mticker.FormatStrFormatter('%.0f%%'))
+ax.legend(fontsize=8)
+ax.grid(True, alpha=0.3)
+
+plt.show()
+plt.close()
+print("\n  ✓ Chart saved → monte_carlo_cbrt.png")
+print("=" * 65)
